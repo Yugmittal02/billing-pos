@@ -1,0 +1,42 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // Function to check if the current user owns the store
+    function isStoreOwner(storeId) {
+      return request.auth != null && get(/databases/$(database)/documents/stores/$(storeId)).data.owner_id == request.auth.uid;
+    }
+
+    match /stores/{storeId} {
+      // Anyone can read store info (needed for QR menu and slug validation)
+      allow read: if true;
+      // Only authenticated users can create a store, and they must set themselves as owner
+      allow create: if request.auth != null && request.resource.data.owner_id == request.auth.uid;
+      // Only the owner can update or delete their store
+      allow update, delete: if request.auth != null && resource.data.owner_id == request.auth.uid;
+    }
+
+    match /products/{productId} {
+      // Anyone can read products (needed for QR menu)
+      allow read: if true;
+      // Only the store owner can manage products
+      allow create: if request.auth != null && isStoreOwner(request.resource.data.store_id);
+      allow update, delete: if request.auth != null && isStoreOwner(resource.data.store_id);
+    }
+
+    match /orders/{orderId} {
+      // Anyone can create an order (for customer QR menu)
+      allow create: if true;
+      // Only the store owner can read, update, or delete orders
+      allow read, update, delete: if request.auth != null && isStoreOwner(resource.data.store_id);
+    }
+
+    match /invoices/{invoiceId} {
+      // Invoices are created by the POS (store owner)
+      allow create: if request.auth != null && isStoreOwner(request.resource.data.store_id);
+      // Only the store owner can read, update, or delete invoices
+      allow read, update, delete: if request.auth != null && isStoreOwner(resource.data.store_id);
+    }
+  }
+}
