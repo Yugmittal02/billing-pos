@@ -2,41 +2,127 @@ rules_version = '2';
 
 service cloud.firestore {
   match /databases/{database}/documents {
-    
-    // Function to check if the current user owns the store
-    function isStoreOwner(storeId) {
-      return request.auth != null && get(/databases/$(database)/documents/stores/$(storeId)).data.owner_id == request.auth.uid;
+
+    // ─── Helper Functions ───────────────────────────────────────────
+    function isAuthenticated() {
+      return request.auth != null;
     }
 
+    function isOwner(storeId) {
+      return isAuthenticated() &&
+        get(/databases/$(database)/documents/stores/$(storeId)).data.owner_id == request.auth.uid;
+    }
+
+    function hasStoreRole(storeId, roles) {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/staff/$(storeId + '_' + request.auth.token.email.replace('.', '_').replace('@', '_'))) &&
+        get(/databases/$(database)/documents/staff/$(storeId + '_' + request.auth.token.email.replace('.', '_').replace('@', '_'))).data.role in roles;
+    }
+
+    function canReadStore(storeId) {
+      return isOwner(storeId) || hasStoreRole(storeId, ['manager', 'cashier', 'staff']);
+    }
+
+    function canWriteStore(storeId) {
+      return isOwner(storeId) || hasStoreRole(storeId, ['manager', 'cashier']);
+    }
+
+    function canManageStore(storeId) {
+      return isOwner(storeId) || hasStoreRole(storeId, ['manager']);
+    }
+
+    // ─── Stores ─────────────────────────────────────────────────────
     match /stores/{storeId} {
-      // Anyone can read store info (needed for QR menu and slug validation)
-      allow read: if true;
-      // Only authenticated users can create a store, and they must set themselves as owner
-      allow create: if request.auth != null && request.resource.data.owner_id == request.auth.uid;
-      // Only the owner can update or delete their store
-      allow update, delete: if request.auth != null && resource.data.owner_id == request.auth.uid;
+      allow read: if isAuthenticated() &&
+        (resource.data.owner_id == request.auth.uid || canReadStore(storeId));
+
+      // Create: anyone authenticated
+      allow create: if isAuthenticated() &&
+        request.resource.data.owner_id == request.auth.uid;
+
+      // Update: owner or manager can update, but NOT the store_type once domain_locked = true
+      allow update: if (isOwner(storeId) || hasStoreRole(storeId, ['manager'])) &&
+        // Enforce domain lock: if domain_locked is true, store_type cannot change
+        (
+          !resource.data.get('domain_locked', false) ||
+          request.resource.data.store_type == resource.data.store_type
+        );
+
+      allow delete: if isOwner(storeId);
     }
 
+    // ─── Products / Inventory ────────────────────────────────────────
     match /products/{productId} {
-      // Anyone can read products (needed for QR menu)
-      allow read: if true;
-      // Only the store owner can manage products
-      allow create: if request.auth != null && isStoreOwner(request.resource.data.store_id);
-      allow update, delete: if request.auth != null && isStoreOwner(resource.data.store_id);
+      allow read: if isAuthenticated() &&
+        canReadStore(resource.data.store_id);
+
+      allow create, update: if isAuthenticated() &&
+        canWriteStore(request.resource.data.store_id);
+
+      allow delete: if isAuthenticated() &&
+        canManageStore(resource.data.store_id);
     }
 
+    // ─── Orders ─────────────────────────────────────────────────────
     match /orders/{orderId} {
-      // Anyone can create an order (for customer QR menu)
-      allow create: if true;
-      // Only the store owner can read, update, or delete orders
-      allow read, update, delete: if request.auth != null && isStoreOwner(resource.data.store_id);
+      allow read: if isAuthenticated() &&
+        canReadStore(resource.data.store_id);
+
+      allow create: if isAuthenticated() &&
+        canWriteStore(request.resource.data.store_id);
+
+      // Status updates (KDS advancing stages) — any staff can do
+      allow update: if isAuthenticated() &&
+        canReadStore(resource.data.store_id);
+
+      allow delete: if isAuthenticated() &&
+        canManageStore(resource.data.store_id);
     }
 
+    // ─── Invoices ────────────────────────────────────────────────────
     match /invoices/{invoiceId} {
-      // Invoices are created by the POS (store owner)
-      allow create: if request.auth != null && isStoreOwner(request.resource.data.store_id);
-      // Only the store owner can read, update, or delete invoices
-      allow read, update, delete: if request.auth != null && isStoreOwner(resource.data.store_id);
+      allow read: if isAuthenticated() &&
+        canReadStore(resource.data.store_id);
+
+      allow create: if isAuthenticated() &&
+        canWriteStore(request.resource.data.store_id);
+
+      // Invoices are immutable once created
+      allow update, delete: if false;
+    }
+
+    // ─── Customers ───────────────────────────────────────────────────
+    match /customers/{customerId} {
+      allow read: if isAuthenticated() &&
+        canReadStore(resource.data.store_id);
+
+      allow create, update: if isAuthenticated() &&
+        canWriteStore(request.resource.data.store_id);
+
+      // Only owner/manager can delete customer data (GDPR)
+      allow delete: if isAuthenticated() &&
+        canManageStore(resource.data.store_id);
+    }
+
+    // ─── Staff ────────────────────────────────────────────────────────
+    match /staff/{staffId} {
+      allow read: if isAuthenticated() &&
+        canReadStore(resource.data.store_id);
+
+      // Only owner/manager can add/remove staff
+      allow create, update, delete: if isAuthenticated() &&
+        canManageStore(request.resource.data.store_id);
+    }
+
+    // ─── Public Menu (QR Ordering) — no auth needed ──────────────────
+    match /public_menu/{storeSlug} {
+      allow read: if true; // Public menu for QR ordering
+      allow write: if false; // Written by Cloud Functions only
+    }
+
+    // ─── Deny everything else ─────────────────────────────────────────
+    match /{document=**} {
+      allow read, write: if false;
     }
   }
 }
