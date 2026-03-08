@@ -10,6 +10,9 @@ const nextConfig = {
       },
     ],
   },
+  experimental: {
+    serverExternalPackages: ["firebase"],
+  },
 };
 
 module.exports = nextConfig;
